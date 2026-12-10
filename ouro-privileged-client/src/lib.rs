@@ -1,5 +1,5 @@
 //! Leaf client crate for `tech.moins.Ouro.Privileged1`, the R19 confirmation mint contract,
-//! and the hostile-input-safe [`console::console_command`] builder (CORE-009, ruling R16).
+//! and the hostile-input-safe `console::console_command` builder (CORE-009, ruling R16).
 //!
 //! # Compile-time safety guarantees (`compile_fail` doctests + positive twins, CORE-009d)
 //!
@@ -7,8 +7,16 @@
 //!
 //! ```compile_fail
 //! # #[cfg(feature = "confirm")] {
-//! use ouro_privileged_client::confirm::{Confirmed, PlanTarget};
-//! let _tok: Confirmed<PlanTarget> = Confirmed { .. };
+//! use std::time::Instant;
+//! use ouro_privileged_client::confirm::{Confirmed, PlanTarget, Strength};
+//! fn forge(target: PlanTarget) -> Confirmed<PlanTarget> {
+//!     Confirmed {
+//!         target,
+//!         met: Strength::Click,
+//!         minted: Instant::now(),
+//!         confirmation_text: String::new(),
+//!     }
+//! }
 //! # }
 //! # #[cfg(not(feature = "confirm"))]
 //! # compile_error!("confirm disabled");
@@ -16,8 +24,14 @@
 //!
 //! ```compile_fail
 //! # #[cfg(feature = "confirm")] {
-//! use ouro_privileged_client::confirm::UserGesture;
-//! let _g = UserGesture { .. };
+//! use std::time::Instant;
+//! use ouro_privileged_client::confirm::{GestureKind, UserGesture};
+//! let _g = UserGesture {
+//!     kind: GestureKind::Click,
+//!     typed: None,
+//!     root_shell_ack: false,
+//!     created: Instant::now(),
+//! };
 //! # }
 //! # #[cfg(not(feature = "confirm"))]
 //! # compile_error!("confirm disabled");
@@ -25,8 +39,15 @@
 //!
 //! ```compile_fail
 //! # #[cfg(feature = "confirm")] {
+//! use ouro_privileged_client::ConfirmRule;
 //! use ouro_privileged_client::confirm::PlanTarget;
-//! let _t = PlanTarget { .. };
+//! let _t = PlanTarget {
+//!     plan_id: String::new(),
+//!     digest: String::new(),
+//!     confirm: ConfirmRule::Click,
+//!     op_count: 0,
+//!     action_timeout_s: 0,
+//! };
 //! # }
 //! # #[cfg(not(feature = "confirm"))]
 //! # compile_error!("confirm disabled");
@@ -34,11 +55,22 @@
 //!
 //! ```compile_fail
 //! # #[cfg(feature = "confirm")] {
+//! use std::time::Duration;
 //! use ouro_privileged_client::confirm::ConfirmLimits;
-//! let _l = ConfirmLimits { .. };
+//! let _l = ConfirmLimits {
+//!     gesture_max_age: Duration::from_secs(1),
+//!     token_max_age: Duration::from_secs(1),
+//! };
 //! # }
 //! # #[cfg(not(feature = "confirm"))]
 //! # compile_error!("confirm disabled");
+//! ```
+//!
+//! ## `PlanReply` cannot be forged outside the crate (`from_wire` is crate-private)
+//!
+//! ```compile_fail
+//! use ouro_privileged_client::PlanReply;
+//! let _ = PlanReply::from_wire;
 //! ```
 //!
 //! Positive twin (valid API usage):
@@ -77,6 +109,26 @@
 //! # #[cfg(feature = "confirm")] {
 //! use ouro_privileged_client::confirm::ConfirmLimits;
 //! let _lim = ConfirmLimits::default();
+//! # }
+//! # #[cfg(not(feature = "confirm"))]
+//! # compile_error!("confirm disabled");
+//! ```
+//!
+//! ```compile_fail
+//! # #[cfg(feature = "confirm")] {
+//! use ouro_privileged_client::confirm::UserGesture;
+//! fn clone_gesture(g: UserGesture) -> UserGesture {
+//!     g.clone()
+//! }
+//! # }
+//! # #[cfg(not(feature = "confirm"))]
+//! # compile_error!("confirm disabled");
+//! ```
+//!
+//! ```compile_fail
+//! # #[cfg(feature = "confirm")] {
+//! use ouro_privileged_client::confirm::UserGesture;
+//! let _g = UserGesture::default();
 //! # }
 //! # #[cfg(not(feature = "confirm"))]
 //! # compile_error!("confirm disabled");
@@ -214,6 +266,8 @@ compile_error!("ouro-privileged-client supports Linux only (CORE-009)");
 
 #[cfg(feature = "client")]
 mod client;
+#[cfg(feature = "client")]
+mod codec;
 #[cfg(feature = "confirm")]
 pub mod confirm;
 #[cfg(feature = "confirm")]
@@ -224,6 +278,6 @@ mod wire;
 pub use client::{Client, ClientConfig, ClientError, Start};
 pub use wire::{
     ConfirmRule, INTROSPECTION_XML, JobState, JobStatus, PRIVILEGED_BUS_NAME, PRIVILEGED_IFACE,
-    PRIVILEGED_PATH, ParamValue, PlanReply, PlanReplyWire, Privileged1Error, ProgressEvent,
-    READ_ONLY_MEMBERS, RecipeInfoWire, RiskTier, TxSummaryWire,
+    PRIVILEGED_PATH, ParamValue, PlanReply, Privileged1Error, ProgressEvent, READ_ONLY_MEMBERS,
+    RecipeInfoWire, RiskTier, TxSummaryWire,
 };

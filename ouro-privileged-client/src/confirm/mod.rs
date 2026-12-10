@@ -479,4 +479,43 @@ mod tests {
             Err(MintError::NotLocal(Origin::Module))
         );
     }
+
+    #[test]
+    fn check_plan_rejects_same_plan_id_with_different_digest() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use crate::wire::{PlanReplyWire, RiskTier};
+
+        let make_plan = |digest: &str| {
+            PlanReply::from_wire(PlanReplyWire {
+                recipe: "power-plan".to_owned(),
+                params: BTreeMap::new(),
+                plan_id: "same-plan-id".to_owned(),
+                digest: digest.to_owned(),
+                confirm: ConfirmRule::Click,
+                tier: RiskTier::Low,
+                command: None,
+                op_count: 1,
+                action_timeout_s: 30,
+                raw_plan: BTreeMap::new(),
+            })
+        };
+
+        let plan_a = make_plan("digest-a");
+        let plan_b = make_plan("digest-b");
+        let limits = ConfirmLimits::for_unit_tests(Duration::from_secs(5), Duration::from_secs(60));
+        let g = UserGesture {
+            kind: GestureKind::Click,
+            typed: None,
+            root_shell_ack: false,
+            created: Instant::now(),
+        };
+        let intent = ConfirmedIntent::for_plan(&plan_a, g, &limits).expect("intent");
+        assert_eq!(intent.check_plan(&plan_a, &limits), Ok(()));
+        assert_eq!(
+            intent.check_plan(&plan_b, &limits),
+            Err(MintError::TargetMismatch)
+        );
+    }
 }

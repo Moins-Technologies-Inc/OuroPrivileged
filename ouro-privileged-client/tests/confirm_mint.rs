@@ -2,7 +2,6 @@
 #![cfg(feature = "confirm")]
 #![expect(clippy::disallowed_methods, reason = "tests mint gestures")]
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -16,7 +15,7 @@ use ouro_privileged_client::confirm::{
     ClickTarget, ConfirmLimits, ConfirmTarget, Confirmed, GestureKind, MintError, Requirement,
     Strength, UserGesture,
 };
-use ouro_privileged_client::{ConfirmRule, ParamValue, PlanReply, PlanReplyWire, RiskTier};
+use ouro_privileged_client::{ParamValue, PlanReply};
 use ouro_test::dbus::TestBus;
 use tempfile::TempDir;
 
@@ -65,6 +64,24 @@ impl ClickTarget for DemoTarget {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DynamicReqTarget {
+    id: &'static str,
+    req: Requirement,
+}
+
+impl PartialEq for DynamicReqTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl ConfirmTarget for DynamicReqTarget {
+    fn requirement(&self) -> Requirement {
+        self.req.clone()
+    }
+}
+
 fn current_uid() -> Result<u32, std::io::Error> {
     use std::os::unix::fs::MetadataExt;
     Ok(fs::metadata("/proc/self")?.uid())
@@ -107,41 +124,6 @@ fn load_fixture_limits(dir: &Path) -> Result<ConfirmLimits, MintError> {
     let uid = current_uid().map_err(|_| MintError::LimitsUntrusted)?;
     let root = SystemRoot::fixture(&RealFs, dir, uid).map_err(|_| MintError::LimitsUntrusted)?;
     ConfirmLimits::load_from(root)
-}
-
-fn sample_click_plan(recipe: &str, key: &str, val: &str, plan_id: &str) -> PlanReply {
-    let mut params = BTreeMap::new();
-    params.insert(key.to_owned(), ParamValue::Str(val.to_owned()));
-    PlanReply::from_wire(PlanReplyWire {
-        recipe: recipe.to_owned(),
-        params,
-        plan_id: plan_id.to_owned(),
-        digest: "digest-abc".to_owned(),
-        confirm: ConfirmRule::Click,
-        tier: RiskTier::Low,
-        command: None,
-        op_count: 1,
-        action_timeout_s: 30,
-        raw_plan: BTreeMap::new(),
-    })
-}
-
-fn sample_phrase_plan(plan_id: &str) -> PlanReply {
-    PlanReply::from_wire(PlanReplyWire {
-        recipe: "hardware-auth".to_owned(),
-        params: BTreeMap::new(),
-        plan_id: plan_id.to_owned(),
-        digest: "digest-phrase".to_owned(),
-        confirm: ConfirmRule::Phrase {
-            expected: "ENABLE HARDWARE SIGN-IN".to_owned(),
-            root_shell_ack: true,
-        },
-        tier: RiskTier::Risky,
-        command: None,
-        op_count: 2,
-        action_timeout_s: 30,
-        raw_plan: BTreeMap::new(),
-    })
 }
 
 #[test]
@@ -245,7 +227,7 @@ fn confirm_limits_load_trust_clamping_missing_and_tighten() {
 }
 
 #[test]
-fn mint_strength_rebinding_staleness_and_check_plan() {
+fn mint_strength_check_and_staleness() {
     let dir = write_fixture_config(Some(5_000), Some(60_000), true, true).expect("fixture");
     let limits = load_fixture_limits(dir.path()).expect("limits");
 
@@ -314,47 +296,27 @@ fn mint_strength_rebinding_staleness_and_check_plan() {
         Err(MintError::TargetMismatch)
     );
 
-    // N3: PowerPlan(balanced) offered snapshots plan / wrong mode / Phrase plan
-    let snap_plan = sample_click_plan("snapshots", "config", "root", "p-snap");
-    let wrong_mode_plan = sample_click_plan("power-plan", "mode", "performance", "p-perf");
-    let ok_plan = sample_click_plan("power-plan", "mode", "balanced", "p-bal");
-    let phrase_plan = sample_phrase_plan("p-phrase");
-
-    let g1 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
-    let t1 = Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g1, &limits).expect("t1");
+    // Confirmed::check returns GestureTooWeak when expected requirement > token strength
+    let click_dyn = DynamicReqTarget {
+        id: "action-1",
+        req: Requirement::Click,
+    };
+    let phrase_dyn = DynamicReqTarget {
+        id: "action-1",
+        req: Requirement::Phrase {
+            expected: "CONFIRM".to_owned(),
+            root_shell_ack: false,
+        },
+    };
+    let g_dyn = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+    let tok_dyn = Confirmed::mint(click_dyn.clone(), g_dyn, &limits).expect("dyn mint");
+    assert_eq!(tok_dyn.check(&click_dyn, &limits), Ok(()));
     assert_eq!(
-        t1.into_plan_intent(&snap_plan, &limits).unwrap_err(),
-        MintError::TargetMismatch
+        tok_dyn.check(&phrase_dyn, &limits),
+        Err(MintError::GestureTooWeak)
     );
 
-    let g2 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
-    let t2 = Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g2, &limits).expect("t2");
-    assert_eq!(
-        t2.into_plan_intent(&wrong_mode_plan, &limits).unwrap_err(),
-        MintError::TargetMismatch
-    );
-
-    let g3 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
-    let t3 = Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g3, &limits).expect("t3");
-    assert_eq!(
-        t3.into_plan_intent(&phrase_plan, &limits).unwrap_err(),
-        MintError::NotClickEligible
-    );
-
-    let g4 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
-    let t4 = Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g4, &limits).expect("t4");
-    let intent = t4
-        .into_plan_intent(&ok_plan, &limits)
-        .expect("matching Click plan converts");
-
-    // R4-6: check_plan accepts matching plan and rejects mismatched plan
-    assert!(intent.check_plan(&ok_plan, &limits).is_ok());
-    assert_eq!(
-        intent.check_plan(&wrong_mode_plan, &limits),
-        Err(MintError::TargetMismatch)
-    );
-
-    // N5: Stale gesture and stale token
+    // N5: Stale gesture and Confirmed::check StaleToken
     let tiny = limits.tighten(1, 1);
     let g_stale = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
     std::thread::sleep(Duration::from_millis(10));
@@ -362,23 +324,18 @@ fn mint_strength_rebinding_staleness_and_check_plan() {
         Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g_stale, &tiny).unwrap_err(),
         MintError::StaleGesture
     );
-    assert_eq!(
-        intent.check_plan(&ok_plan, &tiny),
-        Err(MintError::StaleToken)
-    );
+    assert_eq!(tok_dyn.check(&click_dyn, &tiny), Err(MintError::StaleToken));
 }
 
 #[test]
-fn real_single_instance_forwarded_handler_refuses_all_mint_constructors() {
+fn real_single_instance_forwarded_handler_refuses_mint_and_gestures() {
     let dir = write_fixture_config(Some(5_000), Some(60_000), true, true).expect("fixture");
     let limits = load_fixture_limits(dir.path()).expect("limits");
-    let plan = sample_click_plan("power-plan", "mode", "balanced", "p-fwd");
 
-    // Pre-mint a local token BEFORE entering forwarded handler to test into_plan_intent too.
-    let g_local = UserGesture::from_surface(GestureKind::Click, None, false).expect("local g");
-    let local_tok =
-        Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g_local, &limits).expect("tok");
-    let tok_slot = std::sync::Mutex::new(Some(local_tok));
+    // Pre-mint a local gesture BEFORE entering the forwarded handler so Confirmed::mint is
+    // exercised directly under Origin::Forwarded.
+    let g_for_mint = UserGesture::from_surface(GestureKind::Click, None, false).expect("local g");
+    let g_slot = std::sync::Mutex::new(Some(g_for_mint));
 
     let tbus = TestBus::session_like().expect("test bus");
     let ex = ouro_test::exec();
@@ -386,16 +343,15 @@ fn real_single_instance_forwarded_handler_refuses_all_mint_constructors() {
 
     let primary_bus =
         Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("primary bus");
-    let app_name = "tech.moins.Ouro.TestMintForward";
+    let app_name = "tech.moins.Ouro.TestMintForwardBase";
     let primary = single_instance(&primary_bus, app_name, &[], move |_cmd| {
         let r1 = UserGesture::from_surface(GestureKind::Click, None, false);
         let r2 = UserGesture::from_tty("confirm: ");
-        let r3 = tok_slot
-            .lock()
-            .expect("lock")
-            .take()
-            .expect("token")
-            .into_plan_intent(&plan, &limits);
+        let r3 = Confirmed::mint(
+            DemoTarget::PowerPlan("balanced".into()),
+            g_slot.lock().expect("lock").take().expect("gesture"),
+            &limits,
+        );
 
         let all_not_local = matches!(r1, Err(MintError::NotLocal(Origin::Forwarded)))
             && matches!(r2, Err(MintError::NotLocal(Origin::Forwarded)))
@@ -421,6 +377,283 @@ fn real_single_instance_forwarded_handler_refuses_all_mint_constructors() {
     .expect("forward");
     assert!(
         matches!(res, Instance::Forwarded { exit: 0, .. }),
-        "expected all constructors to return NotLocal(Forwarded), got {res:?}"
+        "expected from_surface, from_tty, and Confirmed::mint to return NotLocal(Forwarded), got {res:?}"
     );
+}
+
+#[cfg(feature = "client")]
+mod with_client {
+    use std::collections::{BTreeMap, HashMap};
+
+    use ouro_ipc::{NameMode, Version};
+    use ouro_privileged_client::confirm::ConfirmedIntent;
+    use ouro_privileged_client::{
+        Client, ClientConfig, PRIVILEGED_BUS_NAME, PRIVILEGED_PATH, Start,
+    };
+    use zbus::{OwnedVariant, interface};
+
+    use super::*;
+
+    struct FakePlanHelper;
+
+    #[interface(name = "tech.moins.Ouro.Privileged1")]
+    impl FakePlanHelper {
+        async fn plan(
+            &self,
+            recipe: &str,
+            params: HashMap<String, OwnedVariant>,
+        ) -> zbus::fdo::Result<(
+            String,
+            String,
+            HashMap<String, OwnedVariant>,
+            HashMap<String, OwnedVariant>,
+        )> {
+            let plan_id = params
+                .get("plan_id_override")
+                .and_then(|v| match &**v {
+                    zbus::Variant::Str(s) => Some(s.as_str().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("plan-{recipe}"));
+            let digest = params
+                .get("digest_override")
+                .and_then(|v| match &**v {
+                    zbus::Variant::Str(s) => Some(s.as_str().to_owned()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "digest-abc".to_owned());
+
+            let mut confirm = HashMap::new();
+            let mut plan = HashMap::new();
+            if recipe == "hardware-auth" {
+                confirm.insert(
+                    "kind".to_owned(),
+                    OwnedVariant::from(zbus::Str::from("phrase")),
+                );
+                confirm.insert(
+                    "expected".to_owned(),
+                    OwnedVariant::from(zbus::Str::from("ENABLE HARDWARE SIGN-IN")),
+                );
+                confirm.insert("root_shell_ack".to_owned(), OwnedVariant::from(true));
+                plan.insert(
+                    "tier".to_owned(),
+                    OwnedVariant::from(zbus::Str::from("risky")),
+                );
+            } else {
+                confirm.insert(
+                    "kind".to_owned(),
+                    OwnedVariant::from(zbus::Str::from("click")),
+                );
+                plan.insert(
+                    "tier".to_owned(),
+                    OwnedVariant::from(zbus::Str::from("low")),
+                );
+            }
+            plan.insert("op_count".to_owned(), OwnedVariant::from(1u64));
+            plan.insert("action_timeout_s".to_owned(), OwnedVariant::from(30u64));
+            Ok((plan_id, digest, confirm, plan))
+        }
+    }
+
+    fn plan_via_client(
+        client: &Client,
+        recipe: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<PlanReply, ouro_privileged_client::ClientError> {
+        let mut params = BTreeMap::new();
+        for (k, v) in extra {
+            params.insert((*k).to_owned(), ParamValue::Str((*v).to_owned()));
+        }
+        client.plan(recipe, &params, Start::Never)
+    }
+
+    #[test]
+    fn into_plan_intent_check_plan_digest_mismatch_and_staleness() {
+        let dir = write_fixture_config(Some(5_000), Some(60_000), true, true).expect("fixture");
+        let limits = load_fixture_limits(dir.path()).expect("limits");
+
+        let tbus = TestBus::session_like().expect("test bus");
+        let ex = ouro_test::exec();
+        let cfg = IpcConfig::default();
+
+        let helper_bus =
+            Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("helper bus");
+        let _name = helper_bus
+            .own_name(PRIVILEGED_BUS_NAME, NameMode::Unique)
+            .expect("own name");
+        let _served = helper_bus
+            .serve(PRIVILEGED_PATH, FakePlanHelper, Version::new(1, 0, &[]))
+            .expect("serve");
+
+        let client_bus =
+            Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("client bus");
+        let client = Client::new(client_bus, ClientConfig::default()).expect("client");
+
+        let snap_plan = plan_via_client(&client, "snapshots", &[("config", "root")]).expect("plan");
+        let wrong_mode_plan = plan_via_client(
+            &client,
+            "power-plan",
+            &[("mode", "performance"), ("plan_id_override", "p-perf")],
+        )
+        .expect("plan");
+        let ok_plan = plan_via_client(
+            &client,
+            "power-plan",
+            &[
+                ("mode", "balanced"),
+                ("plan_id_override", "p-bal"),
+                ("digest_override", "digest-1"),
+            ],
+        )
+        .expect("plan");
+        let same_id_diff_digest = plan_via_client(
+            &client,
+            "power-plan",
+            &[
+                ("mode", "balanced"),
+                ("plan_id_override", "p-bal"),
+                ("digest_override", "digest-2"),
+            ],
+        )
+        .expect("plan");
+        let phrase_plan = plan_via_client(&client, "hardware-auth", &[]).expect("plan");
+
+        // N3: PowerPlan(balanced) offered snapshots plan / wrong mode / Phrase plan
+        let g1 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+        let t1 =
+            Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g1, &limits).expect("t1");
+        assert_eq!(
+            t1.into_plan_intent(&snap_plan, &limits).unwrap_err(),
+            MintError::TargetMismatch
+        );
+
+        let g2 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+        let t2 =
+            Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g2, &limits).expect("t2");
+        assert_eq!(
+            t2.into_plan_intent(&wrong_mode_plan, &limits).unwrap_err(),
+            MintError::TargetMismatch
+        );
+
+        let g3 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+        let t3 =
+            Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g3, &limits).expect("t3");
+        assert_eq!(
+            t3.into_plan_intent(&phrase_plan, &limits).unwrap_err(),
+            MintError::NotClickEligible
+        );
+
+        // M24: into_plan_intent staleness with tighten(..., 1) + sleep -> StaleToken
+        let tiny_token = limits.tighten(5_000, 1);
+        let g_stale_tok = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+        let t_stale = Confirmed::mint(
+            DemoTarget::PowerPlan("balanced".into()),
+            g_stale_tok,
+            &limits,
+        )
+        .expect("t_stale");
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(
+            t_stale.into_plan_intent(&ok_plan, &tiny_token).unwrap_err(),
+            MintError::StaleToken
+        );
+
+        // Valid conversion + check_plan (including M15: same plan_id, different digest)
+        let g4 = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+        let t4 =
+            Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g4, &limits).expect("t4");
+        let intent = t4
+            .into_plan_intent(&ok_plan, &limits)
+            .expect("matching Click plan converts");
+
+        assert!(intent.check_plan(&ok_plan, &limits).is_ok());
+        assert_eq!(
+            intent.check_plan(&wrong_mode_plan, &limits),
+            Err(MintError::TargetMismatch)
+        );
+        assert_eq!(
+            intent.check_plan(&same_id_diff_digest, &limits),
+            Err(MintError::TargetMismatch)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(
+            intent.check_plan(&ok_plan, &tiny_token),
+            Err(MintError::StaleToken)
+        );
+    }
+
+    #[test]
+    fn real_single_instance_forwarded_handler_refuses_for_plan_and_into_plan_intent() {
+        let dir = write_fixture_config(Some(5_000), Some(60_000), true, true).expect("fixture");
+        let limits = load_fixture_limits(dir.path()).expect("limits");
+
+        let tbus = TestBus::session_like().expect("test bus");
+        let ex = ouro_test::exec();
+        let cfg = IpcConfig::default();
+
+        let helper_bus =
+            Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("helper bus");
+        let _name = helper_bus
+            .own_name(PRIVILEGED_BUS_NAME, NameMode::Unique)
+            .expect("own name");
+        let _served = helper_bus
+            .serve(PRIVILEGED_PATH, FakePlanHelper, Version::new(1, 0, &[]))
+            .expect("serve");
+
+        let client_bus =
+            Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("client bus");
+        let client = Client::new(client_bus, ClientConfig::default()).expect("client");
+        let plan = plan_via_client(&client, "power-plan", &[("mode", "balanced")]).expect("plan");
+
+        // Pre-mint a local token and a local gesture BEFORE entering the forwarded handler.
+        let g_local = UserGesture::from_surface(GestureKind::Click, None, false).expect("local g");
+        let local_tok = Confirmed::mint(DemoTarget::PowerPlan("balanced".into()), g_local, &limits)
+            .expect("tok");
+        let g_for_plan =
+            UserGesture::from_surface(GestureKind::Click, None, false).expect("for_plan g");
+        let tok_slot = std::sync::Mutex::new(Some(local_tok));
+        let gesture_slot = std::sync::Mutex::new(Some(g_for_plan));
+
+        let primary_bus =
+            Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("primary bus");
+        let app_name = "tech.moins.Ouro.TestMintForwardPlan";
+        let primary = single_instance(&primary_bus, app_name, &[], move |_cmd| {
+            let r_into = tok_slot
+                .lock()
+                .expect("lock")
+                .take()
+                .expect("token")
+                .into_plan_intent(&plan, &limits);
+            let r_for_plan = ConfirmedIntent::for_plan(
+                &plan,
+                gesture_slot.lock().expect("lock").take().expect("gesture"),
+                &limits,
+            );
+
+            let all_not_local = matches!(r_into, Err(MintError::NotLocal(Origin::Forwarded)))
+                && matches!(r_for_plan, Err(MintError::NotLocal(Origin::Forwarded)));
+
+            CommandReply {
+                exit: if all_not_local { 0 } else { 1 },
+                stdout: format!("{all_not_local}"),
+                stderr: String::new(),
+            }
+        })
+        .expect("primary");
+        assert!(matches!(primary, Instance::Primary(_)));
+
+        let secondary_bus =
+            Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("secondary bus");
+        let res = single_instance(
+            &secondary_bus,
+            app_name,
+            &[OsString::from("probe")],
+            |_| unreachable!(),
+        )
+        .expect("forward");
+        assert!(
+            matches!(res, Instance::Forwarded { exit: 0, .. }),
+            "expected into_plan_intent and for_plan to return NotLocal(Forwarded), got {res:?}"
+        );
+    }
 }

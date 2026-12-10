@@ -380,6 +380,10 @@ pub enum ParamValue {
     Uint(u64),
     /// Array of UTF-8 strings.
     StrList(Vec<String>),
+    /// Nested dictionary with UTF-8 string keys (e.g. `a{ss}` or `a{sv}`).
+    Map(BTreeMap<String, ParamValue>),
+    /// Heterogeneous or non-string list or tuple (e.g. `au`, `av`, `a{...}`, or struct).
+    List(Vec<ParamValue>),
 }
 
 /// Plan metadata returned by `Privileged1.Plan` or `Privileged1.PlanRollback` (CORE-009d).
@@ -400,36 +404,36 @@ pub struct PlanReply {
 }
 
 /// Wire fields used to construct a [`PlanReply`] from a decoded `Privileged1` reply.
-#[doc(hidden)]
+#[cfg(any(feature = "client", all(feature = "confirm", test)))]
 #[derive(Debug, Clone)]
-pub struct PlanReplyWire {
+pub(crate) struct PlanReplyWire {
     /// Recipe identifier.
-    pub recipe: String,
+    pub(crate) recipe: String,
     /// Bound request parameters.
-    pub params: BTreeMap<String, ParamValue>,
+    pub(crate) params: BTreeMap<String, ParamValue>,
     /// Helper-assigned plan identifier.
-    pub plan_id: String,
+    pub(crate) plan_id: String,
     /// Canonical plan digest.
-    pub digest: String,
+    pub(crate) digest: String,
     /// Confirmation rule.
-    pub confirm: ConfirmRule,
+    pub(crate) confirm: ConfirmRule,
     /// Risk tier.
-    pub tier: RiskTier,
+    pub(crate) tier: RiskTier,
     /// Optional local-mode console command.
-    pub command: Option<String>,
+    pub(crate) command: Option<String>,
     /// Operation count.
-    pub op_count: u64,
+    pub(crate) op_count: u64,
     /// Per-action timeout in seconds.
-    pub action_timeout_s: u64,
+    pub(crate) action_timeout_s: u64,
     /// Raw sanitised plan dictionary.
-    pub raw_plan: BTreeMap<String, ParamValue>,
+    pub(crate) raw_plan: BTreeMap<String, ParamValue>,
 }
 
 impl PlanReply {
     /// Construct a [`PlanReply`] from decoded `Privileged1` wire fields.
-    #[doc(hidden)]
+    #[cfg(any(feature = "client", all(feature = "confirm", test)))]
     #[must_use]
-    pub fn from_wire(wire: PlanReplyWire) -> Self {
+    pub(crate) fn from_wire(wire: PlanReplyWire) -> Self {
         Self {
             recipe: wire.recipe,
             params: wire.params,

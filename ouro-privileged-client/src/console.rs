@@ -148,6 +148,9 @@ impl ConsoleProgram {
                 "disable",
                 "status",
                 "clean",
+                "reset-failed",
+                "daemon-reload",
+                "daemon-reexec",
                 "--no-pager",
                 "--no-ask-password",
                 "--what",
@@ -279,10 +282,17 @@ impl ConsoleToken {
         })
     }
 
-    /// Validated systemd unit name (no leading `-`, no `/`).
+    /// Validated systemd unit name (`[A-Za-z0-9:_.@-]+`, no leading `-` or `.`, valid suffix).
     #[must_use]
     pub fn unit_name(raw: &str) -> Option<Self> {
-        if raw.contains('/') {
+        if raw.is_empty()
+            || raw.starts_with('-')
+            || raw.starts_with('.')
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'-'))
+            || !has_valid_unit_suffix(raw)
+        {
             return None;
         }
         Self::value(raw)
@@ -326,10 +336,47 @@ impl ConsoleToken {
         Self::value(raw)
     }
 
-    /// Transaction identifier (`[A-Za-z0-9._-]+`, no leading `-`, no `/`).
+    /// Transaction identifier (`[A-Za-z0-9._-]+`, no `.`, `..`, leading `-`, or `=`, `:`, `@`, `,`).
     #[must_use]
     pub fn tx_id(raw: &str) -> Option<Self> {
-        if raw.contains('/') {
+        if raw.is_empty()
+            || raw == "."
+            || raw.contains("..")
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        Self::value(raw)
+    }
+
+    /// Octal file permission mode (`0[0-7]{3,4}`, e.g. `0640`, `0755`, `04755`).
+    #[must_use]
+    pub fn octal_mode(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if !(bytes.len() == 4 || bytes.len() == 5)
+            || bytes.first().copied() != Some(b'0')
+            || !bytes.iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            return None;
+        }
+        Self::value(raw)
+    }
+
+    /// Non-negative numeric UID or GID (`[0-9]+`, e.g. `0`, `5`).
+    #[must_use]
+    pub fn numeric_id(raw: &str) -> Option<Self> {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Self::value(raw)
+    }
+
+    /// Single-component filename or pattern token (no `/`, not `.` or `..`, no leading `-` or `=`).
+    #[must_use]
+    pub fn basename(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw == "." || raw == ".." || raw.contains('/') {
             return None;
         }
         Self::value(raw)
@@ -443,7 +490,7 @@ impl ConsoleToken {
     }
 
     fn value(raw: &str) -> Option<Self> {
-        if raw.starts_with('-') || !is_safe_token(raw) {
+        if raw.starts_with('-') || raw.starts_with('=') || !is_safe_token(raw) {
             return None;
         }
         if raw.starts_with('/') && is_forbidden_path(raw) {
@@ -544,10 +591,34 @@ fn is_safe_absolute_system_path(raw: &str) -> bool {
 
 fn is_forbidden_path(raw: &str) -> bool {
     path_is_under(raw, "/home")
+        || path_is_under(raw, "/var/home")
         || path_is_under(raw, "/tmp")
         || path_is_under(raw, "/var/tmp")
         || path_is_under(raw, "/run/user")
+        || path_is_under(raw, "/var/run")
+        || path_is_under(raw, "/var/lock")
+        || path_is_under(raw, "/proc")
         || path_is_under(raw, "/dev/shm")
+        || path_is_under(raw, "/dev/mqueue")
+}
+
+fn has_valid_unit_suffix(raw: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        ".service",
+        ".socket",
+        ".device",
+        ".mount",
+        ".automount",
+        ".swap",
+        ".target",
+        ".path",
+        ".timer",
+        ".slice",
+        ".scope",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|suffix| raw.len() > suffix.len() && raw.ends_with(suffix))
 }
 
 fn path_is_under(path: &str, prefix: &str) -> bool {

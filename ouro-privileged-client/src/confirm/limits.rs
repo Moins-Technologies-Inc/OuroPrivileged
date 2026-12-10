@@ -190,6 +190,14 @@ impl ConfirmLimits {
     pub const fn token_max_age(&self) -> Duration {
         self.token_max_age
     }
+
+    #[cfg(test)]
+    pub(super) const fn for_unit_tests(gesture_max_age: Duration, token_max_age: Duration) -> Self {
+        Self {
+            gesture_max_age,
+            token_max_age,
+        }
+    }
 }
 
 /// Log a `ConfigError` by error variant and rule/key only — NEVER with `Display`

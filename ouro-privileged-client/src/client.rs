@@ -10,14 +10,17 @@ use ouro_ipc::{
 };
 use ouro_runtime::error::Trace;
 use thiserror::Error;
-use zbus::{OwnedVariant, Str, Variant};
+use zbus::OwnedVariant;
 
+use crate::codec::{decode_variant_map, encode_param_map};
 use crate::confirm::{ConfirmLimits, ConfirmedIntent, MintError};
 use crate::wire::{
     ConfirmRule, JobState, JobStatus, PRIVILEGED_BUS_NAME, PRIVILEGED_IFACE, PRIVILEGED_PATH,
     ParamValue, PlanReply, PlanReplyWire, Privileged1Error, ProgressEvent, READ_ONLY_MEMBERS,
     RecipeInfoWire, RiskTier, TxSummaryWire,
 };
+
+const MAX_JOB_WAIT_SECS: u64 = 86_400;
 
 const DBUS_DEST: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -74,6 +77,9 @@ pub struct ClientConfig {
     /// Retries of read-only members on `Timeout` (default `1`).
     pub read_retries: u8,
     /// Interactive polkit dialog bound in milliseconds (default `300_000`).
+    ///
+    /// Callers populate this from `*ipc_cfg.interactive_timeout_ms()` so the apply wait deadline
+    /// matches the configured IPC interactive timeout.
     pub interactive_timeout_ms: u32,
 }
 
@@ -417,13 +423,12 @@ impl Client {
             return Ok(initial);
         }
 
-        let extra_action_secs = intent
-            .target()
-            .op_count()
-            .saturating_mul(intent.target().action_timeout_s());
-        let deadline = Instant::now()
-            + Duration::from_millis(u64::from(self.config.interactive_timeout_ms))
-            + Duration::from_secs(extra_action_secs);
+        let deadline = compute_apply_deadline(
+            Instant::now(),
+            self.config.interactive_timeout_ms,
+            intent.target().op_count(),
+            intent.target().action_timeout_s(),
+        )?;
 
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -590,61 +595,22 @@ fn map_ipc_error(err: IpcError) -> ClientError {
     }
 }
 
-fn encode_param_map(params: &BTreeMap<String, ParamValue>) -> HashMap<String, OwnedVariant> {
-    let mut out = HashMap::with_capacity(params.len());
-    for (k, v) in params {
-        let ov = match v {
-            ParamValue::Str(s) => OwnedVariant::from(Str::from(s.clone())),
-            ParamValue::Bool(b) => OwnedVariant::from(*b),
-            ParamValue::Int(i) => OwnedVariant::from(*i),
-            ParamValue::Uint(u) => OwnedVariant::from(*u),
-            ParamValue::StrList(list) => match Variant::from(list.clone()).try_into_owned() {
-                Ok(ov) => ov,
-                Err(err) => {
-                    tracing::debug!(
-                        target: "ouro_privileged_client",
-                        key = k,
-                        error = %err,
-                        "skipped unencodable ParamValue::StrList"
-                    );
-                    continue;
-                }
-            },
-        };
-        out.insert(k.clone(), ov);
-    }
-    out
-}
-
-fn decode_variant_map(raw: HashMap<String, OwnedVariant>) -> BTreeMap<String, ParamValue> {
-    let mut out = BTreeMap::new();
-    for (k, v) in raw {
-        let decoded = match &*v {
-            Variant::Str(s) => Some(ParamValue::Str(s.as_str().to_owned())),
-            Variant::Bool(b) => Some(ParamValue::Bool(*b)),
-            Variant::I16(n) => Some(ParamValue::Int(i64::from(*n))),
-            Variant::I32(n) => Some(ParamValue::Int(i64::from(*n))),
-            Variant::I64(n) => Some(ParamValue::Int(*n)),
-            Variant::U8(n) => Some(ParamValue::Uint(u64::from(*n))),
-            Variant::U16(n) => Some(ParamValue::Uint(u64::from(*n))),
-            Variant::U32(n) => Some(ParamValue::Uint(u64::from(*n))),
-            Variant::U64(n) => Some(ParamValue::Uint(*n)),
-            Variant::Array(arr) => {
-                let mut items = Vec::new();
-                for elem in arr.iter() {
-                    if let Variant::Str(s) = elem {
-                        items.push(s.as_str().to_owned());
-                    }
-                }
-                Some(ParamValue::StrList(items))
-            }
-            _ => None,
-        };
-        if let Some(val) = decoded {
-            out.insert(k, val);
-        }
-    }
-    out
+fn compute_apply_deadline(
+    now: Instant,
+    interactive_timeout_ms: u32,
+    op_count: u64,
+    action_timeout_s: u64,
+) -> Result<Instant, ClientError> {
+    let extra_secs = op_count
+        .saturating_mul(action_timeout_s)
+        .min(MAX_JOB_WAIT_SECS);
+    let total = Duration::from_millis(u64::from(interactive_timeout_ms))
+        .saturating_add(Duration::from_secs(extra_secs))
+        .min(Duration::from_secs(MAX_JOB_WAIT_SECS));
+    now.checked_add(total).ok_or_else(|| ClientError::Protocol {
+        detail: "apply deadline overflow",
+        trace: Trace::capture(),
+    })
 }
 
 fn decode_plan_reply(
@@ -719,4 +685,20 @@ fn decode_plan_reply(
         action_timeout_s,
         raw_plan: plan_map,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_apply_deadline_caps_huge_op_count_without_panicking() {
+        let now = Instant::now();
+        let deadline = compute_apply_deadline(now, 300_000, u64::MAX, u64::MAX)
+            .expect("capped deadline must not fail or panic");
+        assert_eq!(
+            deadline.saturating_duration_since(now),
+            Duration::from_secs(MAX_JOB_WAIT_SECS)
+        );
+    }
 }

@@ -17,8 +17,8 @@ use ouro_privileged_client::confirm::{
     ConfirmLimits, ConfirmedIntent, GestureKind, MintError, UserGesture,
 };
 use ouro_privileged_client::{
-    Client, ClientConfig, ClientError, JobState, PRIVILEGED_BUS_NAME, PRIVILEGED_PATH,
-    Privileged1Error, Start,
+    Client, ClientConfig, ClientError, JobState, PRIVILEGED_BUS_NAME, PRIVILEGED_IFACE,
+    PRIVILEGED_PATH, ParamValue, Privileged1Error, Start,
 };
 use ouro_test::dbus::TestBus;
 use tempfile::TempDir;
@@ -37,6 +37,10 @@ struct FakeState {
     timeout_cancel: Arc<AtomicBool>,
     race_finish_immediately: Arc<AtomicBool>,
     return_error_on_plan: Arc<std::sync::Mutex<Option<String>>>,
+    huge_op_count: Arc<AtomicBool>,
+    apply_saw_interactive_auth: Arc<AtomicBool>,
+    emit_mismatched_job_first: Arc<AtomicBool>,
+    delay_real_finish_ms: Arc<AtomicU32>,
 }
 
 struct FakePrivileged1 {
@@ -55,11 +59,17 @@ impl FakePrivileged1 {
         {
             ex.sleep(Duration::from_millis(500)).await;
         }
+        let mut info: HashMap<String, OwnedVariant> = HashMap::new();
+        let mut instructions: HashMap<String, String> = HashMap::new();
+        instructions.insert("local".to_owned(), "run in console".to_owned());
+        if let Ok(ov) = zbus::Variant::from(instructions).try_into_owned() {
+            info.insert("instructions".to_owned(), ov);
+        }
         Ok(vec![(
             "power-plan".to_owned(),
             "Power Plan".to_owned(),
             0,
-            HashMap::new(),
+            info,
         )])
     }
 
@@ -100,7 +110,12 @@ impl FakePrivileged1 {
             "tier".to_owned(),
             OwnedVariant::from(zbus::Str::from("low")),
         );
-        plan.insert("op_count".to_owned(), OwnedVariant::from(1u64));
+        let op_count = if self.state.huge_op_count.load(Ordering::SeqCst) {
+            u64::MAX
+        } else {
+            1u64
+        };
+        plan.insert("op_count".to_owned(), OwnedVariant::from(op_count));
         plan.insert("action_timeout_s".to_owned(), OwnedVariant::from(5u64));
         Ok((
             format!("plan-{recipe}-1"),
@@ -110,8 +125,36 @@ impl FakePrivileged1 {
         ))
     }
 
+    async fn query(
+        &self,
+        _recipe: &str,
+        _params: HashMap<String, OwnedVariant>,
+    ) -> zbus::fdo::Result<HashMap<String, OwnedVariant>> {
+        let mut report: HashMap<String, OwnedVariant> = HashMap::new();
+        if let Ok(ov) = zbus::Variant::from(vec![10u64, 20u64]).try_into_owned() {
+            report.insert("counts".to_owned(), ov);
+        }
+        let mut nested: HashMap<String, OwnedVariant> = HashMap::new();
+        let mut sub_map: HashMap<String, String> = HashMap::new();
+        sub_map.insert("k".to_owned(), "v".to_owned());
+        if let Ok(ov) = zbus::Variant::from(sub_map).try_into_owned() {
+            nested.insert("sub_map".to_owned(), ov);
+        }
+        if let Ok(ov) = zbus::Variant::from(vec!["a".to_owned(), "b".to_owned()]).try_into_owned() {
+            nested.insert("tags".to_owned(), ov);
+        }
+        if let Ok(ov) = zbus::Variant::from(nested).try_into_owned() {
+            report.insert("nested".to_owned(), ov);
+        }
+        if let Ok(ov) = zbus::Variant::from(("item".to_owned(), 7u64)).try_into_owned() {
+            report.insert("pair".to_owned(), ov);
+        }
+        Ok(report)
+    }
+
     async fn apply(
         &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         _plan_id: &str,
         _digest: &str,
@@ -119,6 +162,15 @@ impl FakePrivileged1 {
         _options: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<String> {
         self.state.apply_hits.fetch_add(1, Ordering::SeqCst);
+        if header
+            .primary()
+            .flags()
+            .contains(zbus::message::Flags::ALLOW_INTERACTIVE_AUTH)
+        {
+            self.state
+                .apply_saw_interactive_auth
+                .store(true, Ordering::SeqCst);
+        }
         if self.state.timeout_apply.load(Ordering::SeqCst)
             && let Ok(ex) = ouro_runtime::exec()
         {
@@ -131,8 +183,27 @@ impl FakePrivileged1 {
             let emitter = emitter.into_owned();
             let jid = job_id.clone();
             let ex_inner = ex.clone();
+            let emit_mismatched = self.state.emit_mismatched_job_first.load(Ordering::SeqCst);
+            let delay_ms = self
+                .state
+                .delay_real_finish_ms
+                .load(Ordering::SeqCst)
+                .max(30);
             let _handle = ex.async_spawn("fake-priv-signals", async move {
-                ex_inner.sleep(Duration::from_millis(30)).await;
+                ex_inner
+                    .sleep(Duration::from_millis(u64::from(delay_ms)))
+                    .await;
+                if emit_mismatched {
+                    let _ = Self::job_finished(
+                        &emitter,
+                        "job-other",
+                        "tx-other",
+                        "applied",
+                        HashMap::new(),
+                    )
+                    .await;
+                    ex_inner.sleep(Duration::from_millis(15)).await;
+                }
                 let _ = Self::progress(&emitter, &jid, 1, 1, "apply").await;
                 let _ =
                     Self::job_finished(&emitter, &jid, "tx-42", "applied", HashMap::new()).await;
@@ -333,12 +404,53 @@ fn read_timeout_retries_but_apply_and_cancel_never_retry() {
     )
     .expect("client");
 
-    // 1. Read-only Recipes retries on Timeout and succeeds on attempt 2.
+    // 1. Read-only Recipes retries on Timeout and succeeds on attempt 2, preserving a{ss}.
     let recipes = client.recipes(Start::Never).expect("recipes after retry");
     assert_eq!(recipes.len(), 1);
     assert_eq!(state.recipes_hits.load(Ordering::SeqCst), 2);
+    let mut expected_instructions = BTreeMap::new();
+    expected_instructions.insert(
+        "local".to_owned(),
+        ParamValue::Str("run in console".to_owned()),
+    );
+    assert_eq!(
+        recipes[0].info.get("instructions"),
+        Some(&ParamValue::Map(expected_instructions)),
+        "Recipes() info['instructions'] (a{{ss}}) must round-trip losslessly"
+    );
 
-    // 2. Plan + Apply with Progress + JobFinished signal.
+    // 1b. Query() with nested arrays, nested dicts, and tuples round-trips losslessly (T1-F2).
+    let report = client
+        .query("power-plan", &BTreeMap::new(), Start::Never)
+        .expect("query");
+    assert_eq!(
+        report.get("counts"),
+        Some(&ParamValue::List(vec![
+            ParamValue::Uint(10),
+            ParamValue::Uint(20),
+        ]))
+    );
+    let mut expected_sub = BTreeMap::new();
+    expected_sub.insert("k".to_owned(), ParamValue::Str("v".to_owned()));
+    let mut expected_nested = BTreeMap::new();
+    expected_nested.insert("sub_map".to_owned(), ParamValue::Map(expected_sub));
+    expected_nested.insert(
+        "tags".to_owned(),
+        ParamValue::StrList(vec!["a".to_owned(), "b".to_owned()]),
+    );
+    assert_eq!(
+        report.get("nested"),
+        Some(&ParamValue::Map(expected_nested))
+    );
+    assert_eq!(
+        report.get("pair"),
+        Some(&ParamValue::List(vec![
+            ParamValue::Str("item".to_owned()),
+            ParamValue::Uint(7),
+        ]))
+    );
+
+    // 2. Plan + Apply with Progress + JobFinished signal and ALLOW_INTERACTIVE_AUTH flag (M02).
     let (_ldir, limits) = fixture_limits().expect("fixture limits");
     let plan = client
         .plan("power-plan", &BTreeMap::new(), Start::Never)
@@ -354,6 +466,10 @@ fn read_timeout_retries_but_apply_and_cancel_never_retry() {
     assert_eq!(status.tx_id, "tx-42");
     assert_eq!(progress_seen.len(), 1);
     assert_eq!(state.apply_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        state.apply_saw_interactive_auth.load(Ordering::SeqCst),
+        "Apply must set D-Bus ALLOW_INTERACTIVE_AUTH header flag"
+    );
 
     // 3. Stale intent refused BEFORE sending Apply (apply_hits unchanged).
     let tiny = limits.tighten(5_000, 1);
@@ -422,4 +538,155 @@ fn read_timeout_retries_but_apply_and_cancel_never_retry() {
         );
     }
     *state.return_error_on_plan.lock().expect("lock") = None;
+
+    // 8. op_count = u64::MAX must NOT panic on deadline calculation (S2-03).
+    state.timeout_apply.store(false, Ordering::SeqCst);
+    state.race_finish_immediately.store(false, Ordering::SeqCst);
+    state.huge_op_count.store(true, Ordering::SeqCst);
+    let huge_plan = client
+        .plan("power-plan", &BTreeMap::new(), Start::Never)
+        .expect("huge plan");
+    assert_eq!(huge_plan.op_count(), u64::MAX);
+    let g_huge = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+    let huge_intent = ConfirmedIntent::for_plan(&huge_plan, g_huge, &limits).expect("intent");
+    let huge_status = client
+        .apply(huge_intent, &limits, |_| {})
+        .expect("apply with u64::MAX op_count must not panic");
+    assert_eq!(huge_status.state, JobState::Finished);
+    state.huge_op_count.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn apply_ignores_spoofed_sender_and_mismatched_job_id_signals() {
+    let tbus = TestBus::session_like().expect("test bus");
+    let ex = ouro_test::exec();
+    let cfg = IpcConfig::default();
+
+    let state = FakeState::default();
+    state
+        .emit_mismatched_job_first
+        .store(true, Ordering::SeqCst);
+    state.delay_real_finish_ms.store(100, Ordering::SeqCst);
+
+    let helper_bus =
+        Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("helper bus");
+    let _name = helper_bus
+        .own_name(PRIVILEGED_BUS_NAME, NameMode::Unique)
+        .expect("own name");
+    let _served = helper_bus
+        .serve(
+            PRIVILEGED_PATH,
+            FakePrivileged1 {
+                state: state.clone(),
+            },
+            Version::new(1, 0, &[]),
+        )
+        .expect("serve");
+
+    let client_bus =
+        Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("client bus");
+    let client = Client::new(
+        client_bus,
+        ClientConfig {
+            plan_timeout_ms: 2_000,
+            start_retries: 1,
+            read_retries: 1,
+            interactive_timeout_ms: 2_000,
+        },
+    )
+    .expect("client");
+
+    let (_ldir, limits) = fixture_limits().expect("fixture limits");
+    let plan = client
+        .plan("power-plan", &BTreeMap::new(), Start::Never)
+        .expect("plan");
+    let g = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+    let intent = ConfirmedIntent::for_plan(&plan, g, &limits).expect("intent");
+
+    // Spawn a second bus connection that emits a spoofed JobFinished for job-42 before the real
+    // helper finishes (kills M13). The real helper also emits JobFinished for job-other before
+    // job-42 (kills M14).
+    let addr = tbus.address.clone();
+    let ex_spoof = ex.clone();
+    let _spoof_handle = ex.async_spawn("spoof-job-finished", async move {
+        ex_spoof.sleep(Duration::from_millis(30)).await;
+        if let Ok(conn) = zbus::connection::Builder::address(addr.as_str())
+            .build()
+            .await
+        {
+            let empty: HashMap<String, OwnedVariant> = HashMap::new();
+            let _ = conn
+                .emit_signal(
+                    None::<&str>,
+                    PRIVILEGED_PATH,
+                    PRIVILEGED_IFACE,
+                    "JobFinished",
+                    &("job-42", "tx-spoofed", "applied", empty),
+                )
+                .await;
+        }
+    });
+
+    let status = client
+        .apply(intent, &limits, |_| {})
+        .expect("apply must wait for real helper's JobFinished");
+    assert_eq!(status.state, JobState::Finished);
+    assert_eq!(
+        status.tx_id, "tx-42",
+        "Client::apply must ignore spoofed-sender and mismatched-job_id JobFinished signals"
+    );
+}
+
+#[test]
+fn apply_when_helper_not_running_returns_not_running_without_activating() {
+    let ex = ouro_test::exec();
+    let cfg = IpcConfig::default();
+    let (_ldir, limits) = fixture_limits().expect("fixture limits");
+
+    // Obtain a valid PlanReply from a running helper on an isolated TestBus.
+    let plan = {
+        let tbus_plan = TestBus::session_like().expect("plan test bus");
+        let helper_bus = Bus::connect(ex, BusKind::Address(tbus_plan.address.clone()), &cfg)
+            .expect("helper bus");
+        let _name = helper_bus
+            .own_name(PRIVILEGED_BUS_NAME, NameMode::Unique)
+            .expect("own name");
+        let _served = helper_bus
+            .serve(
+                PRIVILEGED_PATH,
+                FakePrivileged1 {
+                    state: FakeState::default(),
+                },
+                Version::new(1, 0, &[]),
+            )
+            .expect("serve");
+        let plan_client_bus = Bus::connect(ex, BusKind::Address(tbus_plan.address.clone()), &cfg)
+            .expect("plan client bus");
+        let plan_client = Client::new(plan_client_bus, ClientConfig::default()).expect("client");
+        plan_client
+            .plan("power-plan", &BTreeMap::new(), Start::Never)
+            .expect("plan")
+    };
+
+    // Now call Client::apply on a bus where the helper is activatable but NOT running.
+    let tbus_empty = TestBus::session_like()
+        .expect("empty test bus")
+        .with_activatable(PRIVILEGED_BUS_NAME)
+        .expect("activatable");
+    let bus =
+        Bus::connect(ex, BusKind::Address(tbus_empty.address.clone()), &cfg).expect("client bus");
+    let client = Client::new(bus, ClientConfig::default()).expect("client");
+    let g = UserGesture::from_surface(GestureKind::Click, None, false).expect("g");
+    let intent = ConfirmedIntent::for_plan(&plan, g, &limits).expect("intent");
+
+    let err = client
+        .apply(intent, &limits, |_| {})
+        .expect_err("Apply when helper is not running must return NotRunning");
+    assert!(
+        matches!(err, ClientError::NotRunning),
+        "expected ClientError::NotRunning, got {err:?}"
+    );
+    tbus_empty
+        .assert_no_activation()
+        .expect("Apply must NEVER activate the helper");
 }
