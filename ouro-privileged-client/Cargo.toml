@@ -1,0 +1,39 @@
+[package]
+name = "ouro-privileged-client"
+version = "0.1.0"
+description = "Leaf client crate for tech.moins.Ouro.Privileged1, R19 confirmation tokens, and console_command (CORE-009)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ouro_privileged_client"
+path = "src/lib.rs"
+
+[features]
+default = ["confirm", "client"]
+# R19 confirmation mint contract and hostile-input-safe console_command builder.
+confirm = ["dep:ouro-ipc", "dep:ouro-config", "dep:tracing"]
+# D-Bus Client for tech.moins.Ouro.Privileged1 (implies `confirm`).
+client = ["confirm", "dep:ouro-runtime", "dep:serde", "dep:zbus"]
+
+[dependencies]
+ouro-config = { git = "https://github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "9034dc7fe195c87cf2a26de4f7173dbb79c359de", default-features = false, features = ["store"], optional = true }
+ouro-ipc = { git = "https://github.com/Moins-Technologies-Inc/OuroIPC.git", rev = "e2d90788bcac1fbed139358d089ed17c58a23b8e", default-features = false, optional = true }
+ouro-runtime = { git = "https://github.com/Moins-Technologies-Inc/OuroRuntime.git", rev = "1dad88dffc67f007eb4f8d46f62a494fa4613270", default-features = false, optional = true }
+serde = { version = "1.0.229", default-features = false, features = ["std"], optional = true }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
+zbus = { version = "6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }
+
+[dev-dependencies]
+ouro-config = { git = "https://github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "9034dc7fe195c87cf2a26de4f7173dbb79c359de", default-features = false, features = ["store", "fixture-root"] }
+ouro-runtime = { git = "https://github.com/Moins-Technologies-Inc/OuroRuntime.git", rev = "1dad88dffc67f007eb4f8d46f62a494fa4613270", default-features = false }
+ouro-test = { git = "https://github.com/Moins-Technologies-Inc/OuroTest.git", rev = "b927c950be27f0895e2e64f2bcf2ee37b5996a7d", default-features = false, features = ["discipline", "dbus", "log", "runtime"] }
+tempfile = "3.27.0"
+zbus = { version = "6.6.0", default-features = false, features = ["tokio", "service"] }
+zbus_xml = { version = "6.1.0", default-features = false }
+
+[lints]
+workspace = true
